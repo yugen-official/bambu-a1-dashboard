@@ -37,12 +37,11 @@
 
     .container { max-width: 1220px; margin: 0 auto; }
 
-    /* Header & Controls */
+    /* Header & Full-Width Control Strip (Matches First Screenshot Layout) */
     header {
       display: flex;
-      flex-wrap: wrap;
-      justify-content: space-between;
-      align-items: center;
+      flex-direction: column;
+      align-items: stretch;
       gap: 14px;
       padding-bottom: 18px;
       border-bottom: 1px solid var(--border);
@@ -56,7 +55,8 @@
       display: flex;
       flex-wrap: wrap;
       align-items: center;
-      gap: 10px;
+      gap: 12px;
+      width: 100%;
     }
 
     select#printer-selector,
@@ -65,19 +65,22 @@
       color: var(--text);
       border: 1px solid var(--border);
       border-radius: 10px;
-      padding: 9px 14px;
+      padding: 10px 14px;
       font-size: 13px;
       font-weight: 500;
       cursor: pointer;
       outline: none;
+      height: 40px;
     }
     select#printer-selector {
       border-color: rgba(0, 230, 118, 0.45);
       font-weight: 700;
-      max-width: 260px;
+      min-width: 220px;
+      flex: 0 1 250px;
     }
     select#session-selector {
-      max-width: 360px;
+      flex: 1 1 300px;
+      min-width: 240px;
     }
     select#printer-selector:focus,
     select#session-selector:focus { border-color: var(--green); }
@@ -86,8 +89,10 @@
     .badge {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 8px;
-      padding: 8px 16px;
+      padding: 0 18px;
+      height: 40px;
       border-radius: 999px;
       font-weight: 700;
       font-size: 13px;
@@ -96,6 +101,7 @@
       background: #21262d;
       border: 1px solid var(--border);
       white-space: nowrap;
+      flex: 0 0 auto;
     }
 
     .status-dot {
@@ -432,6 +438,15 @@
     }
     .btn-load-more:hover { border-color: var(--green); }
 
+    @media (max-width: 768px) {
+      select#printer-selector,
+      select#session-selector,
+      .badge {
+        flex: 1 1 100%;
+        max-width: 100%;
+      }
+    }
+
     @media (max-width: 640px) {
       .timing-item {
         border-right: none;
@@ -574,7 +589,7 @@
     const SUPABASE_KEY = "sb_publishable_1tuDdE0EIPisl-XgsQno5g_olhE8B8J";
     const db = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
-    const OFFLINE_THRESHOLD_SEC = 90; // Mark OFFLINE if no heartbeat for > 90s
+    const OFFLINE_THRESHOLD_SEC = 120; // Mark OFFLINE if no heartbeat for > 120s
 
     let printersCache = [];
     let activePrinter = null; // { printer_id, printer_name, model, serial_number, log_table_name, session_table_name }
@@ -827,7 +842,7 @@
         return;
       }
 
-      if (state === "FINISH") {
+      if (state === "FINISH" && isHistoricalSession) {
         badge.classList.add("badge-finished");
         badgeText.textContent = "FINISHED";
         return;
@@ -839,19 +854,26 @@
         return;
       }
 
-      if (state === "RUNNING" || state === "PREPARE") {
-        badge.classList.add("badge-live");
-        badgeText.textContent = "LIVE";
-        return;
-      }
-
       if (state === "PAUSE") {
         badge.classList.add("badge-paused");
         badgeText.textContent = "PAUSED";
         return;
       }
 
-      badgeText.textContent = state || "IDLE";
+      if (state === "RUNNING" || state === "PREPARE") {
+        badge.classList.add("badge-live");
+        badgeText.textContent = "LIVE • PRINTING";
+        return;
+      }
+
+      if (state === "FINISH") {
+        badge.classList.add("badge-finished");
+        badgeText.textContent = "LIVE • FINISHED";
+        return;
+      }
+
+      badge.classList.add("badge-live");
+      badgeText.textContent = "LIVE • IDLE";
     }
 
     // Reset Cards to Empty State When Switching to a Brand-New Printer With Zero Logs Yet
@@ -1019,7 +1041,6 @@
 
       const pSelect = document.getElementById("printer-selector");
       if (error || !data || data.length === 0) {
-        // Fallback to legacy single-printer tables if printers registry is still empty
         printersCache = [{
           printer_id: 0,
           printer_name: "Bambu Lab A1",
