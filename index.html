@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bambu Lab A1 — Telemetry & Session Dashboard</title>
+  <title>Bambu Lab Multi-Printer Telemetry & Session Dashboard</title>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
@@ -59,6 +59,7 @@
       gap: 10px;
     }
 
+    select#printer-selector,
     select#session-selector {
       background: var(--card);
       color: var(--text);
@@ -67,10 +68,18 @@
       padding: 9px 14px;
       font-size: 13px;
       font-weight: 500;
-      max-width: 380px;
       cursor: pointer;
       outline: none;
     }
+    select#printer-selector {
+      border-color: rgba(0, 230, 118, 0.45);
+      font-weight: 700;
+      max-width: 260px;
+    }
+    select#session-selector {
+      max-width: 360px;
+    }
+    select#printer-selector:focus,
     select#session-selector:focus { border-color: var(--green); }
 
     /* Status Pill Badges */
@@ -438,10 +447,13 @@
   <div class="container">
     <header>
       <div class="title-group">
-        <h1>Bambu Lab A1 Monitor</h1>
-        <p id="last-updated">SN: 03919D570309175 • Connecting to Supabase...</p>
+        <h1 id="dashboard-title">Bambu Lab Multi-Printer Hub</h1>
+        <p id="last-updated">Connecting to Supabase printer registry...</p>
       </div>
       <div class="header-controls">
+        <select id="printer-selector" title="Select Printer">
+          <option value="">Loading Printers...</option>
+        </select>
         <select id="session-selector" title="Select Print Session">
           <option value="__LIVE__">LIVE</option>
         </select>
@@ -564,6 +576,10 @@
 
     const OFFLINE_THRESHOLD_SEC = 90; // Mark OFFLINE if no heartbeat for > 90s
 
+    let printersCache = [];
+    let activePrinter = null; // { printer_id, printer_name, model, serial_number, log_table_name, session_table_name }
+    let activePrinterChannel = null;
+
     let sessionsCache = [];
     let selectedMode = "__LIVE__"; // "__LIVE__" or a specific session_id
     let currentRows = [];
@@ -609,17 +625,14 @@
       const g = c.getContext("2d");
       g.fillStyle = color;
 
-      // Upper heater block / hex body
       g.beginPath();
       g.roundRect(4, 2, 12, 6, 1.5);
       g.fill();
 
-      // Collar
       g.beginPath();
       g.rect(6, 8, 8, 2.5);
       g.fill();
 
-      // Tapered conical nozzle tip pointing down
       g.beginPath();
       g.moveTo(5, 10.5);
       g.lineTo(15, 10.5);
@@ -628,7 +641,6 @@
       g.closePath();
       g.fill();
 
-      // Fine orifice tip
       g.beginPath();
       g.rect(9.2, 17.5, 1.6, 1.5);
       g.fill();
@@ -697,7 +709,7 @@
             pointHoverBackgroundColor: "#29b6f6",
             pointHoverBorderColor: "#ffffff",
             pointHoverBorderWidth: 1.5,
-            pointStyle: "rect"
+            pointStyle: "circle"
           }
         ]
       },
@@ -767,10 +779,10 @@
             },
             zoom: {
               wheel: {
-                enabled: false // Disabled so normal scrolling/swiping never triggers zoom
+                enabled: false
               },
               pinch: {
-                enabled: true // Trackpad pinch-to-zoom & touch pinch enabled
+                enabled: true
               },
               drag: {
                 enabled: false
@@ -800,7 +812,7 @@
     document.getElementById("btn-zoom-out").addEventListener("click", () => tempChart.zoom(0.8));
     document.getElementById("btn-zoom-reset").addEventListener("click", () => tempChart.resetZoom());
 
-    // Update Status Badge (LIVE blinking green / PAUSED blinking amber / FINISHED constant green / FAILED constant red / OFFLINE amber-red)
+    // Update Status Badge
     function updateStatusBadge(state, lastEpoch, isHistoricalSession) {
       const badge = document.getElementById("state-badge");
       const badgeText = document.getElementById("state-badge-text");
@@ -842,17 +854,61 @@
       badgeText.textContent = state || "IDLE";
     }
 
+    // Reset Cards to Empty State When Switching to a Brand-New Printer With Zero Logs Yet
+    function renderEmptyPrinterState() {
+      if (!activePrinter) return;
+      document.getElementById("dashboard-title").textContent = `${activePrinter.printer_name} (${activePrinter.model})`;
+      document.getElementById("last-updated").textContent = `SN: ${activePrinter.serial_number} • Waiting for first telemetry packet...`;
+
+      const badge = document.getElementById("state-badge");
+      badge.className = "badge";
+      document.getElementById("state-badge-text").textContent = "WAITING";
+
+      document.getElementById("active-session-id").textContent = "--";
+      document.getElementById("subtask-name").textContent = "No print sessions recorded yet";
+      document.getElementById("task-start-time").textContent = "--:--:--";
+      document.getElementById("log-start-time").textContent = "START: --:--:--";
+      document.getElementById("task-end-time").textContent = "--:--:--";
+      document.getElementById("task-total-time").textContent = "00:00:00";
+      document.getElementById("task-remaining-time").textContent = "00:00";
+
+      document.getElementById("progress-bar").style.width = "0%";
+      document.getElementById("progress-pct-inline").textContent = "0%";
+      document.getElementById("percent-val").textContent = "0%";
+      document.getElementById("layer-val").textContent = "Layer 0 / 0";
+      document.getElementById("nozzle-val").textContent = "0.0°C";
+      document.getElementById("nozzle-target").textContent = "Target: 0°C";
+      document.getElementById("bed-val").textContent = "0.0°C";
+      document.getElementById("bed-target").textContent = "Target: 0°C";
+      document.getElementById("speed-val").textContent = "100%";
+      document.getElementById("wifi-val").textContent = "Fan: 0% • Wi-Fi: --";
+
+      document.getElementById("log-table-body").innerHTML = "";
+      document.getElementById("table-title").textContent = "Print Event Log (Scrollable) • 0 rows";
+      document.getElementById("btn-load-all").style.display = "none";
+
+      tempChart.data.labels = [];
+      tempChart.data.datasets[0].data = [];
+      tempChart.data.datasets[1].data = [];
+      tempChart.update("none");
+    }
+
     // Render Progress & Metrics Cards
     function renderDashboardCards(latestRow, sessionObj, isHistoricalSession) {
       if (!latestRow) return;
+
+      if (activePrinter) {
+        document.getElementById("dashboard-title").textContent = `${activePrinter.printer_name} (${activePrinter.model})`;
+      }
 
       const state = isHistoricalSession && sessionObj ? sessionObj.final_state : latestRow.gcode_state;
       const lastEpoch = isHistoricalSession && sessionObj ? sessionObj.end_epoch : latestRow.unix_epoch;
 
       updateStatusBadge(state, lastEpoch, isHistoricalSession);
 
+      const snDisplay = latestRow.device_sn || activePrinter?.serial_number || "--";
       document.getElementById("last-updated").textContent =
-        `SN: ${latestRow.device_sn} • Last Sync: ${latestRow.timestamp} (${latestRow.trigger})`;
+        `SN: ${snDisplay} • Last Sync: ${latestRow.timestamp} (${latestRow.trigger})`;
 
       const activeSubtask = sessionObj?.subtask_name || latestRow.subtask_name;
       document.getElementById("subtask-name").textContent =
@@ -861,7 +917,6 @@
       document.getElementById("active-session-id").textContent =
         sessionObj?.session_id ? sessionObj.session_id : "IDLE";
 
-      // START, END, TOTAL, REMAINING formatting
       const startTs = sessionObj?.start_timestamp || latestRow.timestamp;
       const startHHMMSS = extractHHMMSS(startTs);
       const startEpoch = sessionObj?.start_epoch || latestRow.unix_epoch;
@@ -875,11 +930,9 @@
         ? extractHHMMSS(sessionObj?.end_timestamp || latestRow.timestamp)
         : "--:--:--";
 
-      // TOTAL: elapsed time from session start up to the latest received update
       const elapsedSeconds = Math.max(0, Number(endEpoch) - Number(startEpoch));
       document.getElementById("task-total-time").textContent = formatSecondsToHHMMSS(elapsedSeconds);
 
-      // REMAINING: HH:MM (00:00 if completed/failed)
       const remMins = isFinishedOrFailed ? 0 : (latestRow.mc_remaining_time ?? 0);
       document.getElementById("task-remaining-time").textContent = formatMinutesToHHMM(remMins);
 
@@ -906,7 +959,7 @@
       document.getElementById("wifi-val").textContent = `Fan: ${fanPct}% • Wi-Fi: ${latestRow.wifi_signal ?? "--"}`;
     }
 
-    // Render Chart (Downsampled safely for 72h+ prints) & Table (with Frozen Timestamp Column)
+    // Render Chart & Table
     function renderTableAndChart(rows) {
       const tbody = document.getElementById("log-table-body");
       tbody.innerHTML = "";
@@ -941,7 +994,6 @@
       }
       tbody.appendChild(fragment);
 
-      // Chronological order for chart, downsampled to <= 400 points so multi-day prints render smoothly
       const chronological = [...rows].reverse();
       const maxPoints = 400;
       const step = chronological.length > maxPoints ? Math.ceil(chronological.length / maxPoints) : 1;
@@ -958,21 +1010,56 @@
       renderTableAndChart(currentRows);
     });
 
-    // Populate Dropdown Directly from print_sessions Table
-    async function loadSessionsDropdown() {
+    // Load Registered Printers From Supabase Registry Table
+    async function loadPrintersDropdown() {
       const { data, error } = await db
-        .from("print_sessions")
+        .from("printers")
+        .select("*")
+        .order("printer_id", { ascending: true });
+
+      const pSelect = document.getElementById("printer-selector");
+      if (error || !data || data.length === 0) {
+        // Fallback to legacy single-printer tables if printers registry is still empty
+        printersCache = [{
+          printer_id: 0,
+          printer_name: "Bambu Lab A1",
+          model: "A1",
+          serial_number: "03919D570309175",
+          log_table_name: "printer_logs",
+          session_table_name: "print_sessions"
+        }];
+      } else {
+        printersCache = data;
+      }
+
+      const prevSerial = activePrinter?.serial_number || "";
+      pSelect.innerHTML = "";
+      printersCache.forEach(p => {
+        const opt = document.createElement("option");
+        opt.value = p.serial_number;
+        opt.textContent = `${p.printer_name} (${p.model})`;
+        pSelect.appendChild(opt);
+      });
+
+      const found = printersCache.find(p => p.serial_number === prevSerial);
+      activePrinter = found || printersCache[0];
+      pSelect.value = activePrinter.serial_number;
+    }
+
+    // Populate Session Dropdown From Active Printer's Dedicated Session Table
+    async function loadSessionsDropdown() {
+      if (!activePrinter) return;
+      const { data, error } = await db
+        .from(activePrinter.session_table_name)
         .select("*")
         .order("start_epoch", { ascending: false });
 
-      if (error || !data) return;
-      sessionsCache = data;
+      sessionsCache = (!error && data) ? data : [];
 
       const selector = document.getElementById("session-selector");
       const prevVal = selector.value || "__LIVE__";
       selector.innerHTML = "";
 
-      // Top option: LIVE
       const latestSession = sessionsCache[0];
       const liveOpt = document.createElement("option");
       liveOpt.value = "__LIVE__";
@@ -983,7 +1070,6 @@
       }
       selector.appendChild(liveOpt);
 
-      // Session options: [session_id] subtask_name (+ [Failed] only if FAILED)
       sessionsCache.forEach(s => {
         const opt = document.createElement("option");
         opt.value = s.session_id;
@@ -994,18 +1080,22 @@
 
       if ([...selector.options].some(o => o.value === prevVal)) {
         selector.value = prevVal;
+      } else {
+        selectedMode = "__LIVE__";
+        selector.value = "__LIVE__";
       }
     }
 
-    // Fetch All Logs for a Specific Session Window (Paginated in 1,000-row chunks)
+    // Fetch All Logs for a Specific Session Window From Active Printer's Log Table
     async function fetchLogsForSession(sessionObj) {
+      if (!activePrinter) return [];
       let allRows = [];
       let beforeEpoch = Number(sessionObj.end_epoch) + 1;
       const minEpoch = Number(sessionObj.start_epoch);
 
       for (let page = 0; page < 100; page++) {
         const { data, error } = await db
-          .from("printer_logs")
+          .from(activePrinter.log_table_name)
           .select("*")
           .eq("subtask_name", sessionObj.subtask_name)
           .gte("unix_epoch", minEpoch)
@@ -1027,6 +1117,7 @@
 
     // Switch View Between LIVE Mode and Any Historical Session
     async function refreshActiveView() {
+      if (!activePrinter) return;
       showAllTableRows = false;
       tempChart.resetZoom();
 
@@ -1036,7 +1127,7 @@
           currentRows = await fetchLogsForSession(activeSession);
         } else {
           const { data } = await db
-            .from("printer_logs")
+            .from(activePrinter.log_table_name)
             .select("*")
             .order("unix_epoch", { ascending: false })
             .order("id", { ascending: false })
@@ -1049,13 +1140,16 @@
           const matchedSession = sessionsCache.find(s => s.subtask_name === latestLiveRow.subtask_name) || activeSession;
           renderDashboardCards(latestLiveRow, matchedSession, false);
           renderTableAndChart(currentRows);
+        } else {
+          latestLiveRow = null;
+          renderEmptyPrinterState();
         }
       } else {
         const sessionObj = sessionsCache.find(s => s.session_id === selectedMode);
         if (!sessionObj) return;
         currentRows = await fetchLogsForSession(sessionObj);
         const topRow = currentRows[0] || {
-          device_sn: "03919D570309175",
+          device_sn: activePrinter.serial_number,
           timestamp: sessionObj.end_timestamp,
           unix_epoch: sessionObj.end_epoch,
           trigger: "SESSION",
@@ -1071,6 +1165,55 @@
       }
     }
 
+    // Subscribe Realtime to the Active Printer's Dedicated Log & Session Tables
+    function subscribeToActivePrinter() {
+      if (activePrinterChannel) {
+        db.removeChannel(activePrinterChannel);
+        activePrinterChannel = null;
+      }
+      if (!activePrinter) return;
+
+      activePrinterChannel = db
+        .channel(`bambu-monitor-${activePrinter.serial_number}`)
+        .on("postgres_changes", { event: "INSERT", schema: "public", table: activePrinter.log_table_name }, payload => {
+          const newRow = payload.new;
+          latestLiveRow = newRow;
+
+          if (selectedMode === "__LIVE__") {
+            const activeSession = sessionsCache[0] || null;
+            if (currentRows.length > 0 && currentRows[0].subtask_name !== newRow.subtask_name) {
+              currentRows = [newRow];
+            } else {
+              currentRows.unshift(newRow);
+            }
+            const matchedSession = sessionsCache.find(s => s.subtask_name === newRow.subtask_name) || activeSession;
+            renderDashboardCards(newRow, matchedSession, false);
+            renderTableAndChart(currentRows);
+          }
+        })
+        .on("postgres_changes", { event: "*", schema: "public", table: activePrinter.session_table_name }, async () => {
+          await loadSessionsDropdown();
+        })
+        .subscribe();
+    }
+
+    async function switchActivePrinter(serialNumber) {
+      const found = printersCache.find(p => p.serial_number === serialNumber);
+      if (!found) return;
+      activePrinter = found;
+      selectedMode = "__LIVE__";
+      currentRows = [];
+      latestLiveRow = null;
+
+      subscribeToActivePrinter();
+      await loadSessionsDropdown();
+      await refreshActiveView();
+    }
+
+    document.getElementById("printer-selector").addEventListener("change", async (e) => {
+      await switchActivePrinter(e.target.value);
+    });
+
     document.getElementById("session-selector").addEventListener("change", async (e) => {
       selectedMode = e.target.value;
       await refreshActiveView();
@@ -1083,33 +1226,21 @@
       }
     }, 10000);
 
-    // Realtime Subscriptions: Live Telemetry & Session Updates
-    db.channel("bambu-monitor-realtime")
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "printer_logs" }, payload => {
-        const newRow = payload.new;
-        latestLiveRow = newRow;
-
-        if (selectedMode === "__LIVE__") {
-          const activeSession = sessionsCache[0] || null;
-          if (currentRows.length > 0 && currentRows[0].subtask_name !== newRow.subtask_name) {
-            currentRows = [newRow];
-          } else {
-            currentRows.unshift(newRow);
-          }
-          const matchedSession = sessionsCache.find(s => s.subtask_name === newRow.subtask_name) || activeSession;
-          renderDashboardCards(newRow, matchedSession, false);
-          renderTableAndChart(currentRows);
-        }
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "print_sessions" }, async () => {
-        await loadSessionsDropdown();
+    // Watch printers registry for newly added printers
+    db.channel("bambu-printers-registry")
+      .on("postgres_changes", { event: "*", schema: "public", table: "printers" }, async () => {
+        await loadPrintersDropdown();
       })
       .subscribe();
 
     // Initial Boot Sequence
     (async function init() {
-      await loadSessionsDropdown();
-      await refreshActiveView();
+      await loadPrintersDropdown();
+      if (activePrinter) {
+        subscribeToActivePrinter();
+        await loadSessionsDropdown();
+        await refreshActiveView();
+      }
     })();
   </script>
 </body>
